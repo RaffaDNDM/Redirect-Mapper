@@ -11,7 +11,7 @@ pip install -r requirements.txt
 python redirect_mapper.py <input_file> <output_file> [--visible]
 ```
 
-![](.img/example_usage.png)
+![](https://3928478158-files.gitbook.io/~/files/v0/b/gitbook-x-prod.appspot.com/o/spaces%2FhjMjdRXwO33Lfo7uCpl6%2Fuploads%2Fgit-blob-6997f0a96a4ebeac71027fdadffd68e8c4a2d634%2Fexample_usage.png?alt=media)
 
 ## Arguments
 
