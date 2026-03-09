@@ -1,11 +1,11 @@
 import os
 import ipaddress
 import argparse
+import socket
+import hashlib
 from urllib.parse import urlparse
-
+from multiprocessing import Pool, cpu_count, current_process
 import pyfiglet
-from pyparsing import line
-from requests import options
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.support.ui import WebDriverWait
@@ -14,10 +14,11 @@ from webdriver_manager.chrome import ChromeDriverManager
 from termcolor import colored
 from alive_progress import alive_bar
 
-redirected_domains = set()
+# -------- CONFIG --------
+driver = None
+PROXY = None
 
-# ----------- Helpers -----------
-
+# -------- Helpers --------
 def is_ip(value):
     try:
         ipaddress.ip_address(value)
@@ -25,101 +26,65 @@ def is_ip(value):
     except ValueError:
         return False
 
-
 def normalize_input(value):
     value = value.strip()
     if not value:
         return None
-
     parsed = urlparse(value)
-
-    # If already full URL
     if parsed.scheme and parsed.netloc:
         return value
-
-    # If looks like domain or IP (no scheme)
     if "." in value or is_ip(value):
         return f"http://{value}"
-
     return None
 
+def resolve_ip(hostname):
+    try:
+        return socket.gethostbyname(hostname)
+    except Exception:
+        return "-"
 
-# ----------- Argument Parser -----------
+def sha256_hash(data):
+    try:
+        return hashlib.sha256(data.encode("utf-8")).hexdigest()
+    except Exception:
+        return "-"
 
-def parse_arguments():
-    parser = argparse.ArgumentParser(
-        description="Scan URLs/domains from a file and detect final redirect destinations.",
-        epilog="Example: python redirect_mapper.py input.txt output.csv",
-    )
-
-    parser.add_argument(
-        "input_file",
-        help="Path to input file containing domains/URLs (one per line)"
-    )
-
-    parser.add_argument(
-        "output_file",
-        help="Path to output CSV file"
-    )
-
-    parser.add_argument(
-        "--visible",
-        action="store_true",
-        help="Run browser in visible mode (disable headless)"
-    )
-
-    return parser.parse_args()
-
-
-# ----------- File Validation -----------
-
-def validate_files(input_file, output_file):
-    if not os.path.isfile(input_file):
-        print(colored(f"Error: Input file '{input_file}' does not exist.", "red"))
-        exit(1)
-
-    if not os.access(input_file, os.R_OK):
-        print(colored(f"Error: Input file '{input_file}' is not readable.", "red"))
-        exit(1)
-
-    # Check if output file directory exists
-    output_dir = os.path.dirname(os.path.abspath(output_file))
-    if not os.path.isdir(output_dir):
-        print(colored(f"Error: Output directory '{output_dir}' does not exist.", "red"))
-        exit(1)
-
-
-# ----------- Main -----------
-
-def main():
-    print(colored(pyfiglet.figlet_format("Redirect Mapper", font="slant"), "green"))
-    args = parse_arguments()
-    validate_files(args.input_file, args.output_file)
-
-    # ----------- Chrome Config -----------
+# -------- Selenium Worker Initialization --------
+def init_worker(proxy=None, insecure=False):
+    """
+    Initialize a Selenium driver per worker process.
+    """
+    global driver
+    global PROXY
+    PROXY = proxy
 
     options = Options()
-    if not args.visible:
-        options.add_argument("--headless=new")
-
-    options.add_argument("--start-maximized")
+    options.add_argument("--headless=new")
     options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    options.add_experimental_option("useAutomationExtension", False)
+    options.add_argument("--disable-gpu")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-extensions")
+    options.add_argument("--blink-settings=imagesEnabled=false")
     options.add_argument("--log-level=3")
-    options.add_argument("--silent") 
+    
+    if insecure:
+        options.add_argument("--ignore-certificate-errors")
+        options.add_argument("--allow-running-insecure-content")
+        options.set_capability("acceptInsecureCerts", True)
+
+    if PROXY:
+        options.add_argument(f"--proxy-server={PROXY}")
 
     driver = webdriver.Chrome(
         service=Service(ChromeDriverManager().install()),
         options=options
     )
 
-    # Hide webdriver flag
     driver.execute_script(
         "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
     )
 
-    # Realistic user agent
     driver.execute_cdp_cmd(
         "Network.setUserAgentOverride",
         {
@@ -131,56 +96,87 @@ def main():
         },
     )
 
+# -------- Worker Function --------
+def process_url(raw_input):
+    global driver
+    url = normalize_input(raw_input)
+    if not url:
+        return f"{raw_input},-,-,-,-"
     try:
-        with open(args.input_file, "r") as f, open(args.output_file, "w") as output_file:
-            output_file.write("Original Input,Normalized URL,Final URL,Redirected Domain/IP\n")
-            lines = [line for line in f if line.strip()]
+        driver.get(url)
+        WebDriverWait(driver, 10).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
+        final_url = driver.current_url
+        body = driver.page_source
+        body_hash = sha256_hash(body)
+        parsed = urlparse(final_url)
+        hostname = parsed.hostname
+        ip = resolve_ip(hostname) if hostname else "-"
+        return f"{raw_input},{url},{final_url},{ip},{body_hash}"
+    except Exception:
+        return f"{raw_input},{url if url else '-'},-,-,-"
 
+# -------- Arguments --------
+def parse_arguments():
+    parser = argparse.ArgumentParser(
+        description="Scan URLs/domains and detect redirect destinations"
+    )
+    parser.add_argument("input_file", help="Input file containing domains/URLs")
+    parser.add_argument("output_file", help="Output CSV file")
+    parser.add_argument(
+        "--proxy", help="HTTP proxy (example: http://127.0.0.1:8080)", default=None
+    )
+    parser.add_argument(
+        "--num", help="# of processes", default=cpu_count()
+    )
+    parser.add_argument(
+        "--insecure",
+        action="store_true",
+        help="Accept insecure SSL certificates"
+    )
+    return parser.parse_args()
+
+# -------- Main --------
+def main():
+    args = parse_arguments()
+    proxy = args.proxy
+    
+    try:
+        num_processes = int(args.num)
+    except:
+        print("Invalid number of processes")
+        exit(1)
+
+    num_processes = min(num_processes, cpu_count())
+
+    print(colored(pyfiglet.figlet_format("Redirect Mapper", font="slant"), "green"))
+
+    # ---- Print parameters used ----
+    print(colored("Parameters:", "cyan"))
+    print(f"  Input file   : {args.input_file}")
+    print(f"  Output file  : {args.output_file}")
+    print(f"  Processes    : {num_processes}")
+    print(f"  Proxy        : {proxy if proxy else 'None'}")
+    print(f"  Insecure SSL : {args.insecure}")
+    print()
+
+    if not os.path.isfile(args.input_file):
+        print(colored("Input file not found", "red"))
+        return
+
+    with open(args.input_file) as f:
+        lines = [l.strip() for l in f if l.strip()]
+
+    with open(args.output_file, "w") as out:
+        out.write("Original Input,Normalized URL,Final URL,Final IP,SHA256 Body\n")
+
+        # Use Pool with initializer
+        with Pool(num_processes, initializer=init_worker, initargs=(proxy, args.insecure)) as pool:
             with alive_bar(len(lines)) as bar:
-                for line in lines:
-                    raw_input_value = line.strip()
-                    if not raw_input_value:
-                        continue
-
-                    url = normalize_input(raw_input_value)
-                    if not url:
-                        print(colored(f"Skipping invalid input: '{raw_input_value}'", "yellow"))
-                        bar.text = f"Skipping invalid input: {raw_input_value}"                        
-                        bar()
-                        continue
-
-                    bar.text = f"Checking {raw_input_value} -> {url}"
-
-                    try:
-                        driver.get(url)
-
-                        WebDriverWait(driver, 10).until(
-                            lambda d: d.execute_script("return document.readyState") == "complete"
-                        )
-
-                        final_url = driver.current_url
-                        parsed = urlparse(final_url)
-                        hostname = parsed.hostname
-
-                        if hostname:
-                            hostname = hostname.lower()
-                            redirected_domains.add(hostname)
-                            output_file.write(
-                                f"{raw_input_value},{url},{final_url},{hostname}\n"
-                            )
-
-                    except Exception as e:
-                        bar.text = f"Error processing {raw_input_value}: {e}"
-                    
+                for result in pool.imap_unordered(process_url, lines):
+                    out.write(result + "\n")
                     bar()
-
-        print(colored("\nUNIQUE redirected domains:", "yellow"))
-        for d in sorted(redirected_domains):
-            print(d)
-
-    finally:
-        driver.quit()
-
 
 if __name__ == "__main__":
     main()
