@@ -1,5 +1,7 @@
-pyfiglet
 selenium
 webdriver-manager
+pyfiglet
 termcolor
 alive-progress
+imagehash
+Pillow
