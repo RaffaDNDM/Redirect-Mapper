@@ -6,6 +6,9 @@ The tool is designed for **large-scale redirect analysis**, **security research*
 
 After the scan completes, Redirect Mapper automatically **groups visually similar pages using perceptual hash clustering**, helping identify shared templates, parked domains, phishing kits, or CDN error pages.
 
+# Workflow
+![](https://3928478158-files.gitbook.io/~/files/v0/b/gitbook-x-prod.appspot.com/o/spaces%2FhjMjdRXwO33Lfo7uCpl6%2Fuploads%2Fgit-blob-484d7e57f03b0bff2fb35cffed4b9fab6162b0dd%2Fworkflow.png?alt=media)
+
 # Installation
 
 ```bash
